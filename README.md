@@ -91,6 +91,16 @@ Two services let automations ask whether the robot drove through a rectangle aft
 
 A mark keeps the first few points of the path, so a later check can tell whether the robot is still on the same job (only the path after the mark counts) or has started a new one (its whole path counts). The robot's own last-clean-begin time only changes when a job ends, so it can't tell jobs apart mid-job; `job` is still accepted, e.g. `{{ states('sensor.<vacuum>_last_clean_begin') }}`, and only used for marks made before this. Zone coordinates are the ones `app_zoned_clean` uses.
 
+## Show the robot live
+
+For your own cards: the websocket command `roborock_obstacle_photos/live` is a subscription that sends an event on every new map, for each vacuum:
+
+- `position`: `[x, y, heading]` in the robot's own coordinates (mm, degrees; heading is `null` on maps without it)
+- `path` and `path_start`: the points driven since the last event, and the place of the first one in the whole path. `path_start: 0` means the path starts over. The first event holds up to the last 3000 points.
+- `map_time`: when that map was read
+
+The core integration refreshes the map about every 30 seconds. While at least one page is subscribed and the robot is cleaning or returning to its dock, this integration asks for a map 10 seconds after each answer, one request at a time. If the robot does not answer within 8 seconds, or takes longer than 3, it goes back to the normal pace until that job ends.
+
 ## Example: send pet photos to your phone
 
 ```yaml

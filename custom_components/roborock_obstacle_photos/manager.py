@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
-from datetime import timedelta
+from datetime import datetime, timedelta
 import logging
 from pathlib import Path
 from typing import Any
@@ -22,9 +22,13 @@ from homeassistant.util import dt as dt_util
 from .const import (
     DOMAIN,
     EVENT_NEW_PHOTO,
+    LIVE_INTERVAL,
+    LIVE_SLOW,
+    LIVE_TIMEOUT,
     PET_TYPES,
     ROBOROCK_DOMAIN,
     STORAGE_VERSION,
+    signal_map,
     signal_updated,
 )
 from .map_obstacles import (
@@ -33,6 +37,7 @@ from .map_obstacles import (
     label_for,
     parse_obstacles_with_photo,
     parse_path,
+    parse_position,
     zone_coverage,
 )
 from .map_rooms import MapRoom, parse_rooms, rooms_digest
@@ -94,12 +99,20 @@ class ObstaclePhotoManager:
         self._photos: dict[str, dict[str, Any]] = {}
         # Path driven in the current or last job, and named marks into it.
         self.path: list[tuple[int, int]] = []
+        # Where the robot was on the last map: x, y, heading; and when that was.
+        self.position: tuple[int, int, int | None] | None = None
+        self.map_time: datetime | None = None
+        self._last_raw: bytes | None = None
         # Room outlines from the map, re-traced only when the layout changes.
         self.rooms: list[MapRoom] = []
         self._rooms_digest: str | None = None
         self._marks: dict[str, dict[str, Any]] = {}
         self._lock = asyncio.Lock()
         self._unsub: Callable[[], None] | None = None
+        # Pages showing the robot live, and the task that asks for maps for them.
+        self._viewers = 0
+        self._live_task: asyncio.Task[None] | None = None
+        self.live_interval = LIVE_INTERVAL
 
     @property
     def device_entry(self) -> dr.DeviceEntry | None:
@@ -166,12 +179,72 @@ class ObstaclePhotoManager:
         if self._unsub:
             self._unsub()
             self._unsub = None
+        self._stop_live()
 
     @callback
     def _handle_home_update(self) -> None:
         self.entry.async_create_background_task(
             self.hass, self.async_process(), name=f"{DOMAIN}_process_{self.duid}"
         )
+
+    @callback
+    def async_add_viewer(self) -> Callable[[], None]:
+        """Keep the map fresher than core does while a page shows the robot."""
+        self._viewers += 1
+        if self._live_task is None:
+            self._live_task = self.entry.async_create_background_task(
+                self.hass, self._async_live(), name=f"{DOMAIN}_live_{self.duid}"
+            )
+
+        @callback
+        def remove() -> None:
+            self._viewers -= 1
+            if not self._viewers:
+                self._stop_live()
+
+        return remove
+
+    @callback
+    def _stop_live(self) -> None:
+        if self._live_task:
+            self._live_task.cancel()
+            self._live_task = None
+
+    @property
+    def driving(self) -> bool:
+        """Whether the robot is out cleaning or on its way back."""
+        status = self.coordinator.properties_api.status
+        return bool(status.in_cleaning) or status.in_returning == 1
+
+    async def _async_live(self) -> None:
+        """Ask for a new map every few seconds while the robot drives.
+
+        One request at a time. If the robot fails to answer or is slow, it is
+        left to core's own pace until this job ends.
+        """
+        loop = self.hass.loop
+        relaxed = False
+        while True:
+            await asyncio.sleep(self.live_interval)
+            if not self.driving:
+                relaxed = False
+                continue
+            if relaxed:
+                continue
+            started = loop.time()
+            try:
+                async with asyncio.timeout(LIVE_TIMEOUT):
+                    await self.coordinator.properties_api.map_content.refresh()
+            except (RoborockException, TimeoutError, ValueError) as err:
+                _LOGGER.info("Live map stopped for this job: %s", err or "timeout")
+                relaxed = True
+                continue
+            took = loop.time() - started
+            _LOGGER.debug("Live map took %.2f s", took)
+            relaxed = took > LIVE_SLOW
+            if relaxed:
+                _LOGGER.info("Live map stopped for this job: took %.1f s", took)
+            self._handle_home_update()
 
     async def async_refresh(self) -> None:
         """Ask the core integration for a fresh map, then process it."""
@@ -186,6 +259,13 @@ class ObstaclePhotoManager:
                 return
             try:
                 self.path = await self.hass.async_add_executor_job(parse_path, raw)
+                self.position = await self.hass.async_add_executor_job(
+                    parse_position, raw
+                )
+                if raw != self._last_raw:
+                    self._last_raw = raw
+                    self.map_time = dt_util.utcnow()
+                    async_dispatcher_send(self.hass, signal_map(self.duid))
                 digest = await self.hass.async_add_executor_job(rooms_digest, raw)
                 if digest != self._rooms_digest:
                     self.rooms = await self.hass.async_add_executor_job(parse_rooms, raw)

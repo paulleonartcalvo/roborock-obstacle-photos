@@ -22,7 +22,17 @@ PRUNE_INTERVAL = timedelta(hours=6)
 # Obstacle type codes the robot uses for animals (see vacuum-map-parser-roborock).
 PET_TYPES = frozenset({49, 50})
 
+# While a page shows the robot live: seconds between maps, and when to give up.
+LIVE_INTERVAL = 10
+LIVE_SLOW = 3
+LIVE_TIMEOUT = 8
+
 
 def signal_updated(duid: str) -> str:
     """Dispatcher signal sent when a device's photos change."""
     return f"{DOMAIN}_updated_{duid}"
+
+
+def signal_map(duid: str) -> str:
+    """Dispatcher signal sent as soon as a new map from this vacuum was read."""
+    return f"{DOMAIN}_map_{duid}"

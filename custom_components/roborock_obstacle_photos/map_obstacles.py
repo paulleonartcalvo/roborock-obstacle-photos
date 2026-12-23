@@ -1,4 +1,4 @@
-"""Read obstacles that have photos, and the driven path, from a raw Roborock map.
+"""Read obstacles with photos, the driven path and the robot from a raw Roborock map.
 
 The stock map parser only reads photo ids from 28-byte obstacle records, but
 newer robots (e.g. a296) use 36-byte records with the id at the same offset.
@@ -13,6 +13,7 @@ import struct
 from .const import PET_TYPES
 
 PATH_BLOCK = 3
+ROBOT_POSITION_BLOCK = 8
 OBSTACLES_WITH_PHOTO_BLOCK = 15
 OTHER = "other"
 
@@ -113,6 +114,18 @@ def parse_path(raw: bytes) -> list[tuple[int, int]]:
                 for offset in range(0, len(data) - 3, 4)
             ]
     return []
+
+
+def parse_position(raw: bytes) -> tuple[int, int, int | None] | None:
+    """Return the robot's x, y and heading in degrees (None on maps without it)."""
+    for block_type, _header, data in _blocks(raw):
+        if block_type == ROBOT_POSITION_BLOCK and len(data) >= 8:
+            x, y = struct.unpack_from("<ii", data)
+            angle = struct.unpack_from("<i", data, 8)[0] if len(data) >= 12 else None
+            if angle is not None and angle > 0xFF:
+                angle = (angle & 0xFF) - 256  # some firmware: one signed byte, junk above
+            return x, y, angle
+    return None
 
 
 def _parse_block(header: bytes, data: bytes) -> list[MapObstacle]:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import timedelta
 import json
 from pathlib import Path
@@ -19,9 +20,11 @@ from homeassistant.helpers import device_registry as dr, entity_registry as er
 from homeassistant.setup import async_setup_component
 from homeassistant.util import dt as dt_util
 
+from custom_components.roborock_obstacle_photos.manager import async_get_managers
 from custom_components.roborock_obstacle_photos.const import DOMAIN, EVENT_NEW_PHOTO
 from custom_components.roborock_obstacle_photos.map_obstacles import (
     obstacle_categories,
+    parse_position,
     zone_coverage,
 )
 
@@ -37,7 +40,13 @@ def _path_block(points) -> bytes:
     return struct.pack("<HHIIIII", 3, 20, len(data), len(data), len(points), 4, 0)[:20] + data
 
 
-def _synthetic_map(obstacles=OBSTACLES, path=()) -> bytes:
+def _position_block(position) -> bytes:
+    """The robot's own block: x, y and, on most models, the direction it faces."""
+    data = struct.pack(f"<{len(position)}i", *position)
+    return struct.pack("<HHI", 8, 8, len(data)) + data
+
+
+def _synthetic_map(obstacles=OBSTACLES, path=(), position=None) -> bytes:
     """A minimal Roborock map: file header, one image-like filler block, block 15."""
     header = b"rr" + struct.pack("<H", 20) + bytes(16)
     filler = struct.pack("<HHI", 2, 8, 4) + b"\x00" * 4
@@ -46,7 +55,8 @@ def _synthetic_map(obstacles=OBSTACLES, path=()) -> bytes:
         for i, (t, pid) in enumerate(obstacles)
     )
     block = struct.pack("<HHIH", 15, 12, len(records), len(obstacles)) + bytes(2) + records
-    return header + filler + _path_block(path) + block
+    robot = _position_block(position) if position else b""
+    return header + filler + _path_block(path) + robot + block
 
 
 @pytest.fixture(autouse=True)
@@ -66,7 +76,8 @@ def _fake_coordinator(raw: bytes):
 
     properties_api = SimpleNamespace(
         home=SimpleNamespace(add_update_listener=add_update_listener),
-        map_content=SimpleNamespace(raw_api_response=raw),
+        map_content=SimpleNamespace(raw_api_response=raw, refresh=AsyncMock()),
+        status=SimpleNamespace(in_cleaning=0, in_returning=0),
         obstacle_photos=SimpleNamespace(get_photo=AsyncMock(side_effect=get_photo)),
     )
     coordinator = SimpleNamespace(
@@ -484,3 +495,151 @@ async def test_mark_path_keep_first(hass: HomeAssistant, tmp_path: Path) -> None
     drive([(24000, 24000), (24100, 24100), (24200, 24200)])
     newer = await call("mark_path", name="mop_only", job="A", keep_first=True)
     assert newer["index"] == 3
+
+
+def test_parse_position() -> None:
+    """The robot's position and heading, with and without the heading."""
+    assert parse_position(_synthetic_map()) is None
+    assert parse_position(_synthetic_map(position=(26099, 25607))) == (26099, 25607, None)
+    assert parse_position(_synthetic_map(position=(26099, 25607, 90))) == (26099, 25607, 90)
+    assert parse_position(_synthetic_map(position=(26099, 25607, -90))) == (26099, 25607, -90)
+    # Some firmware stores a negative angle in one byte with junk above it.
+    assert parse_position(_synthetic_map(position=(1, 2, 0x01A6))) == (1, 2, 0xA6 - 256)
+
+
+async def _next_map(hass: HomeAssistant, coordinator, listeners, raw: bytes) -> None:
+    coordinator.properties_api.map_content.raw_api_response = raw
+    for listener in list(listeners):
+        listener()
+    # Not wait_background_tasks: with a page open, the live loop never ends.
+    manager = async_get_managers(hass)[0]
+    async with asyncio.timeout(5):
+        while manager._last_raw != raw:
+            await asyncio.sleep(0.01)
+    await hass.async_block_till_done()
+
+
+async def test_live_feed(hass: HomeAssistant, tmp_path: Path, hass_ws_client) -> None:
+    """The live feed sends where the robot is, then only the newly driven part of the path."""
+    _, coordinator, listeners, _ = await _setup(hass, tmp_path)
+    path = [(1000 + 50 * i, 2000) for i in range(6)]
+    await _next_map(hass, coordinator, listeners, _synthetic_map(path=path[:4], position=(1150, 2000, 0)))
+
+    client = await hass_ws_client(hass)
+    await client.send_json_auto_id({"type": f"{DOMAIN}/live"})
+    assert (await client.receive_json())["success"]
+    first = (await client.receive_json())["event"]
+    assert first["duid"] == DUID
+    assert first["position"] == [1150, 2000, 0]
+    assert first["path"] == [list(p) for p in path[:4]]
+    assert first["path_start"] == 0
+    assert first["map_time"]
+
+    await _next_map(hass, coordinator, listeners, _synthetic_map(path=path, position=(1250, 2000, 5)))
+    more = (await client.receive_json())["event"]
+    assert more["position"] == [1250, 2000, 5]
+    assert more["path"] == [list(p) for p in path[4:]]
+    assert more["path_start"] == 4
+
+    # A new job starts a new path: it is sent from its beginning.
+    await _next_map(hass, coordinator, listeners, _synthetic_map(path=[(9, 9), (59, 9)], position=(59, 9, 0)))
+    new = (await client.receive_json())["event"]
+    assert new["path_start"] == 0
+    assert new["path"] == [[9, 9], [59, 9]]
+
+
+async def test_live_feed_starts_with_the_end_of_a_long_path(hass: HomeAssistant, tmp_path: Path, hass_ws_client) -> None:
+    """A page that opens late in a job only needs the last stretch."""
+    _, coordinator, listeners, _ = await _setup(hass, tmp_path)
+    path = [(i, 0) for i in range(4000)]
+    await _next_map(hass, coordinator, listeners, _synthetic_map(path=path, position=(3999, 0, 0)))
+    client = await hass_ws_client(hass)
+    await client.send_json_auto_id({"type": f"{DOMAIN}/live"})
+    assert (await client.receive_json())["success"]
+    event = (await client.receive_json())["event"]
+    assert event["path_start"] == 1000
+    assert event["path"][-1] == [3999, 0]
+
+
+async def test_live_feed_stops_when_the_page_closes(hass: HomeAssistant, tmp_path: Path, hass_ws_client) -> None:
+    """Unsubscribing removes the listener."""
+    _, coordinator, listeners, _ = await _setup(hass, tmp_path)
+    client = await hass_ws_client(hass)
+    await client.send_json_auto_id({"type": f"{DOMAIN}/live"})
+    sub = (await client.receive_json())["id"]
+    await client.receive_json()
+    await client.send_json_auto_id({"type": "unsubscribe_events", "subscription": sub})
+    assert (await client.receive_json())["success"]
+    await _next_map(hass, coordinator, listeners, _synthetic_map(position=(5, 5, 0)))
+    await client.send_json_auto_id({"type": "ping"})
+    assert (await client.receive_json())["type"] == "pong"
+
+
+async def _open_live(hass: HomeAssistant, hass_ws_client, manager, interval: float = 0.02):
+    manager.live_interval = interval
+    client = await hass_ws_client(hass)
+    await client.send_json_auto_id({"type": f"{DOMAIN}/live"})
+    sub = (await client.receive_json())["id"]
+    await client.receive_json()
+    return client, sub
+
+
+async def test_live_asks_for_maps_only_while_driving_and_watched(hass: HomeAssistant, tmp_path: Path, hass_ws_client) -> None:
+    """Extra map requests start with the robot and end with the page."""
+    entry, coordinator, _, _ = await _setup(hass, tmp_path)
+    manager = async_get_managers(hass)[0]
+    refresh = coordinator.properties_api.map_content.refresh
+    status = coordinator.properties_api.status
+
+    status.in_cleaning = 1
+    await asyncio.sleep(0.1)
+    assert refresh.await_count == 0  # nobody is watching
+
+    status.in_cleaning = 0
+    client, sub = await _open_live(hass, hass_ws_client, manager)
+    await asyncio.sleep(0.1)
+    assert refresh.await_count == 0  # docked
+
+    async def new_map() -> None:
+        n = refresh.await_count + 1
+        coordinator.properties_api.map_content.raw_api_response = _synthetic_map(position=(n, 0, 0))
+
+    refresh.side_effect = new_map
+    status.in_returning = 1
+    event = (await client.receive_json())["event"]
+    assert event["position"][0] >= 1
+
+    await client.send_json_auto_id({"type": "unsubscribe_events", "subscription": sub})
+    await asyncio.sleep(0.05)
+    count = refresh.await_count
+    await asyncio.sleep(0.1)
+    assert refresh.await_count == count
+
+
+async def test_live_backs_off_until_the_job_ends(hass: HomeAssistant, tmp_path: Path, hass_ws_client) -> None:
+    """A robot that does not answer is left alone for the rest of the job."""
+    _, coordinator, _, _ = await _setup(hass, tmp_path)
+    manager = async_get_managers(hass)[0]
+    refresh = coordinator.properties_api.map_content.refresh
+    status = coordinator.properties_api.status
+    refresh.side_effect = TimeoutError
+    status.in_cleaning = 1
+    await _open_live(hass, hass_ws_client, manager)
+    await asyncio.sleep(0.15)
+    assert refresh.await_count == 1
+    status.in_cleaning = 0
+    await asyncio.sleep(0.06)
+    status.in_cleaning = 1
+    await asyncio.sleep(0.06)
+    assert refresh.await_count == 2
+
+
+async def test_live_stops_with_the_integration(hass: HomeAssistant, tmp_path: Path, hass_ws_client) -> None:
+    """Unloading ends the requests even with a page open."""
+    entry, coordinator, _, _ = await _setup(hass, tmp_path)
+    manager = async_get_managers(hass)[0]
+    await _open_live(hass, hass_ws_client, manager)
+    manager.async_stop()
+    coordinator.properties_api.status.in_cleaning = 1
+    await asyncio.sleep(0.1)
+    assert coordinator.properties_api.map_content.refresh.await_count == 0
