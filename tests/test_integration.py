@@ -20,7 +20,7 @@ from homeassistant.helpers import device_registry as dr, entity_registry as er
 from homeassistant.setup import async_setup_component
 from homeassistant.util import dt as dt_util
 
-from custom_components.roborock_obstacle_photos.manager import async_get_managers
+from custom_components.roborock_obstacle_photos.manager import _device_name, async_get_managers
 from custom_components.roborock_obstacle_photos.const import DOMAIN, EVENT_NEW_PHOTO
 from custom_components.roborock_obstacle_photos.map_obstacles import (
     obstacle_categories,
@@ -643,3 +643,17 @@ async def test_live_stops_with_the_integration(hass: HomeAssistant, tmp_path: Pa
     coordinator.properties_api.status.in_cleaning = 1
     await asyncio.sleep(0.1)
     assert coordinator.properties_api.map_content.refresh.await_count == 0
+
+
+def test_device_name() -> None:
+    """The name is read from both kinds of DeviceInfo, without the deprecated dict access."""
+
+    class NewDeviceInfo:
+        name = "Vacuum"
+
+        def get(self, key: str) -> None:
+            raise AssertionError("deprecated")
+
+    assert _device_name({"name": "Vacuum"}) == "Vacuum"
+    assert _device_name(NewDeviceInfo()) == "Vacuum"
+    assert _device_name({}) is None

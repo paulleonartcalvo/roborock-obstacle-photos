@@ -65,6 +65,13 @@ def async_get_manager(hass: HomeAssistant, duid: str) -> ObstaclePhotoManager | 
 MARK_HEAD_POINTS = 10  # path points kept with a mark to recognise its job
 
 
+def _device_name(info: Any) -> str | None:
+    """Read the name from a DeviceInfo: an object in newer Home Assistant, a dict before."""
+    if isinstance(info, dict):
+        return info.get("name")
+    return getattr(info, "name", None)
+
+
 class ObstaclePhotoManager:
     """Watches a vacuum's map and saves every new obstacle photo to /media."""
 
@@ -87,7 +94,7 @@ class ObstaclePhotoManager:
         self.retention_days = retention_days
         self.obstacle_types = frozenset(obstacle_types) if obstacle_types else None
         self.duid: str = coordinator.duid
-        self.device_name: str = coordinator.device_info.get("name") or self.duid
+        self.device_name: str = _device_name(coordinator.device_info) or self.duid
         self.media_root = Path(
             hass.config.media_dirs.get("local") or hass.config.path("media")
         )
