@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock
 import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry, async_capture_events
 
+from roborock.data import RoborockStateCode
 from homeassistant.components import media_source
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant
@@ -77,7 +78,7 @@ def _fake_coordinator(raw: bytes):
     properties_api = SimpleNamespace(
         home=SimpleNamespace(add_update_listener=add_update_listener),
         map_content=SimpleNamespace(raw_api_response=raw, refresh=AsyncMock()),
-        status=SimpleNamespace(in_cleaning=0, in_returning=0),
+        status=SimpleNamespace(in_cleaning=0, in_returning=0, state=None),
         obstacle_photos=SimpleNamespace(get_photo=AsyncMock(side_effect=get_photo)),
     )
     coordinator = SimpleNamespace(
@@ -575,8 +576,8 @@ async def test_live_feed_stops_when_the_page_closes(hass: HomeAssistant, tmp_pat
     assert (await client.receive_json())["type"] == "pong"
 
 
-async def _open_live(hass: HomeAssistant, hass_ws_client, manager, interval: float = 0.02):
-    manager.live_interval = interval
+async def _open_live(hass: HomeAssistant, hass_ws_client, manager, interval: float = 0.02, retry: float = 0.1):
+    manager.live_interval, manager.live_retry = interval, retry
     client = await hass_ws_client(hass)
     await client.send_json_auto_id({"type": f"{DOMAIN}/live"})
     sub = (await client.receive_json())["id"]
@@ -616,22 +617,65 @@ async def test_live_asks_for_maps_only_while_driving_and_watched(hass: HomeAssis
     assert refresh.await_count == count
 
 
-async def test_live_backs_off_until_the_job_ends(hass: HomeAssistant, tmp_path: Path, hass_ws_client) -> None:
-    """A robot that does not answer is left alone for the rest of the job."""
+async def test_live_tries_again_after_a_break(hass: HomeAssistant, tmp_path: Path, hass_ws_client) -> None:
+    """A robot that does not answer once gets a break, not silence for the rest of the job."""
     _, coordinator, _, _ = await _setup(hass, tmp_path)
     manager = async_get_managers(hass)[0]
     refresh = coordinator.properties_api.map_content.refresh
     status = coordinator.properties_api.status
     refresh.side_effect = TimeoutError
     status.in_cleaning = 1
-    await _open_live(hass, hass_ws_client, manager)
+    await _open_live(hass, hass_ws_client, manager, retry=0.3)
     await asyncio.sleep(0.15)
     assert refresh.await_count == 1
-    status.in_cleaning = 0
-    await asyncio.sleep(0.06)
-    status.in_cleaning = 1
-    await asyncio.sleep(0.06)
-    assert refresh.await_count == 2
+    refresh.side_effect = None
+    await asyncio.sleep(0.3)
+    assert refresh.await_count >= 3
+
+
+async def test_live_survives_an_unexpected_error(hass: HomeAssistant, tmp_path: Path, hass_ws_client) -> None:
+    """One odd answer does not end the updates until every page is closed."""
+    _, coordinator, _, _ = await _setup(hass, tmp_path)
+    manager = async_get_managers(hass)[0]
+    refresh = coordinator.properties_api.map_content.refresh
+    refresh.side_effect = KeyError("odd")
+    coordinator.properties_api.status.in_cleaning = 1
+    await _open_live(hass, hass_ws_client, manager, retry=0.05)
+    await asyncio.sleep(0.03)
+    refresh.side_effect = None
+    await asyncio.sleep(0.2)
+    assert refresh.await_count >= 3
+
+
+async def test_live_asks_at_once_when_a_page_opens(hass: HomeAssistant, tmp_path: Path, hass_ws_client) -> None:
+    """The map in memory can be old: a page does not wait a whole interval. Going from page to page does not add requests."""
+    _, coordinator, _, _ = await _setup(hass, tmp_path)
+    manager = async_get_managers(hass)[0]
+    refresh = coordinator.properties_api.map_content.refresh
+    coordinator.properties_api.status.in_cleaning = 1
+    client, sub = await _open_live(hass, hass_ws_client, manager, interval=30)
+    await asyncio.sleep(0.05)
+    assert refresh.await_count == 1
+    await client.send_json_auto_id({"type": "unsubscribe_events", "subscription": sub})
+    await asyncio.sleep(0.05)
+    await _open_live(hass, hass_ws_client, manager, interval=30)
+    await asyncio.sleep(0.05)
+    assert refresh.await_count == 1
+
+
+async def test_live_follows_the_robot_home(hass: HomeAssistant, tmp_path: Path, hass_ws_client) -> None:
+    """After a job has ended the counters say nothing for a while, but the state does."""
+    _, coordinator, _, _ = await _setup(hass, tmp_path)
+    manager = async_get_managers(hass)[0]
+    status = coordinator.properties_api.status
+    status.in_cleaning = status.in_returning = 0
+    status.state = RoborockStateCode.returning_home
+    assert manager.driving
+    status.state = RoborockStateCode.charging
+    assert not manager.driving
+    await _open_live(hass, hass_ws_client, manager)
+    await asyncio.sleep(0.05)
+    assert coordinator.properties_api.map_content.refresh.await_count == 0
 
 
 async def test_live_stops_with_the_integration(hass: HomeAssistant, tmp_path: Path, hass_ws_client) -> None:

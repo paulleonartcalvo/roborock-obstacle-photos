@@ -99,7 +99,7 @@ For your own cards: the websocket command `roborock_obstacle_photos/live` is a s
 - `path` and `path_start`: the points driven since the last event, and the place of the first one in the whole path. `path_start: 0` means the path starts over. The first event holds up to the last 3000 points.
 - `map_time`: when that map was read
 
-The core integration refreshes the map about every 30 seconds. While at least one page is subscribed and the robot is cleaning or returning to its dock, this integration asks for a map 10 seconds after each answer, one request at a time. If the robot does not answer within 8 seconds, or takes longer than 3, it goes back to the normal pace until that job ends.
+The core integration refreshes the map about every 30 seconds. While at least one page is subscribed and the robot is cleaning or returning to its dock, this integration asks for a map 10 seconds after each answer, one request at a time. The first request goes out as soon as a page subscribes. If the robot does not answer within 8 seconds, or takes longer than 3, it gets a 30 second break before the next one.
 
 ## Example: send pet photos to your phone
 

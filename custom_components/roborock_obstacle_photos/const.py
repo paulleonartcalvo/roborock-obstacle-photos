@@ -22,10 +22,28 @@ PRUNE_INTERVAL = timedelta(hours=6)
 # Obstacle type codes the robot uses for animals (see vacuum-map-parser-roborock).
 PET_TYPES = frozenset({49, 50})
 
-# While a page shows the robot live: seconds between maps, and when to give up.
+# While a page shows the robot live: seconds between maps, and how long to leave
+# a robot alone that was slow or did not answer.
 LIVE_INTERVAL = 10
+LIVE_RETRY = 30
 LIVE_SLOW = 3
 LIVE_TIMEOUT = 8
+# States (names in python-roborock) in which the robot moves around.
+DRIVING_STATES = frozenset(
+    {
+        "cleaning",
+        "docking",
+        "going_to_target",
+        "going_to_wash_the_mop",
+        "manual_mode",
+        "mapping",
+        "remote_control_active",
+        "returning_home",
+        "segment_cleaning",
+        "spot_cleaning",
+        "zoned_cleaning",
+    }
+)
 
 
 def signal_updated(duid: str) -> str:

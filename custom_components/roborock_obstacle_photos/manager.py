@@ -21,8 +21,10 @@ from homeassistant.util import dt as dt_util
 
 from .const import (
     DOMAIN,
+    DRIVING_STATES,
     EVENT_NEW_PHOTO,
     LIVE_INTERVAL,
+    LIVE_RETRY,
     LIVE_SLOW,
     LIVE_TIMEOUT,
     PET_TYPES,
@@ -120,6 +122,8 @@ class ObstaclePhotoManager:
         self._viewers = 0
         self._live_task: asyncio.Task[None] | None = None
         self.live_interval = LIVE_INTERVAL
+        self.live_retry = LIVE_RETRY
+        self._live_asked: float | None = None
 
     @property
     def device_entry(self) -> dr.DeviceEntry | None:
@@ -221,36 +225,47 @@ class ObstaclePhotoManager:
     def driving(self) -> bool:
         """Whether the robot is out cleaning or on its way back."""
         status = self.coordinator.properties_api.status
-        return bool(status.in_cleaning) or status.in_returning == 1
+        return (
+            bool(status.in_cleaning)
+            or status.in_returning == 1
+            # Pushed at once; the two counters above only follow with the next poll.
+            or getattr(status.state, "name", None) in DRIVING_STATES
+        )
 
     async def _async_live(self) -> None:
         """Ask for a new map every few seconds while the robot drives.
 
-        One request at a time. If the robot fails to answer or is slow, it is
-        left to core's own pace until this job ends.
+        One request at a time, the first one right away: the map in memory can
+        be minutes old when a page opens. If the robot fails to answer or is
+        slow, it gets a longer break before the next try.
         """
         loop = self.hass.loop
-        relaxed = False
+        pause = self.live_interval
         while True:
-            await asyncio.sleep(self.live_interval)
+            if self._live_asked is not None:
+                await asyncio.sleep(max(0, self._live_asked + pause - loop.time()))
             if not self.driving:
-                relaxed = False
+                pause = self.live_interval
+                await asyncio.sleep(min(1, pause))
                 continue
-            if relaxed:
-                continue
-            started = loop.time()
+            started = self._live_asked = loop.time()
             try:
                 async with asyncio.timeout(LIVE_TIMEOUT):
                     await self.coordinator.properties_api.map_content.refresh()
             except (RoborockException, TimeoutError, ValueError) as err:
-                _LOGGER.info("Live map stopped for this job: %s", err or "timeout")
-                relaxed = True
+                _LOGGER.info("No live map: %s", err or "timeout")
+                self._live_asked, pause = loop.time(), self.live_retry
+                continue
+            except Exception:  # an odd answer must not end the updates for good
+                _LOGGER.exception("Could not get a live map")
+                self._live_asked, pause = loop.time(), self.live_retry
                 continue
             took = loop.time() - started
             _LOGGER.debug("Live map took %.2f s", took)
-            relaxed = took > LIVE_SLOW
-            if relaxed:
-                _LOGGER.info("Live map stopped for this job: took %.1f s", took)
+            pause = self.live_interval
+            if took > LIVE_SLOW:
+                _LOGGER.info("The live map took %.1f s", took)
+                self._live_asked, pause = loop.time(), self.live_retry
             self._handle_home_update()
 
     async def async_refresh(self) -> None:
