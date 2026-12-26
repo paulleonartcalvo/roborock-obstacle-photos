@@ -47,7 +47,11 @@ def _position_block(position) -> bytes:
     return struct.pack("<HHI", 8, 8, len(data)) + data
 
 
-def _synthetic_map(obstacles=OBSTACLES, path=(), position=None) -> bytes:
+def _codes_block(codes) -> bytes:
+    return struct.pack("<HHI", 18, 8, len(codes)) + bytes(codes)
+
+
+def _synthetic_map(obstacles=OBSTACLES, path=(), position=None, codes=()) -> bytes:
     """A minimal Roborock map: file header, one image-like filler block, block 15."""
     header = b"rr" + struct.pack("<H", 20) + bytes(16)
     filler = struct.pack("<HHI", 2, 8, 4) + b"\x00" * 4
@@ -57,7 +61,8 @@ def _synthetic_map(obstacles=OBSTACLES, path=(), position=None) -> bytes:
     )
     block = struct.pack("<HHIH", 15, 12, len(records), len(obstacles)) + bytes(2) + records
     robot = _position_block(position) if position else b""
-    return header + filler + _path_block(path) + robot + block
+    modes = _codes_block(codes) if codes else b""
+    return header + filler + _path_block(path) + modes + robot + block
 
 
 @pytest.fixture(autouse=True)
@@ -225,6 +230,8 @@ async def test_card_feed_and_script(hass: HomeAssistant, tmp_path: Path, hass_cl
         f"/{DOMAIN}/roborock-obstacle-map-card.js?v={version}"
     ]
     assert vacuum["rooms"] == []  # the synthetic map has no room cells
+    assert vacuum["carpets"] == []
+    assert vacuum["areas"] == {"no_go": [], "no_mop": [], "walls": []}
 
 
 async def test_retention_deletes_old_photos_not_on_map(hass: HomeAssistant, tmp_path: Path) -> None:
@@ -524,7 +531,7 @@ async def test_live_feed(hass: HomeAssistant, tmp_path: Path, hass_ws_client) ->
     """The live feed sends where the robot is, then only the newly driven part of the path."""
     _, coordinator, listeners, _ = await _setup(hass, tmp_path)
     path = [(1000 + 50 * i, 2000) for i in range(6)]
-    await _next_map(hass, coordinator, listeners, _synthetic_map(path=path[:4], position=(1150, 2000, 0)))
+    await _next_map(hass, coordinator, listeners, _synthetic_map(path=path[:4], position=(1150, 2000, 0), codes=[8, 8, 0, 1]))
 
     client = await hass_ws_client(hass)
     await client.send_json_auto_id({"type": f"{DOMAIN}/live"})
@@ -534,19 +541,22 @@ async def test_live_feed(hass: HomeAssistant, tmp_path: Path, hass_ws_client) ->
     assert first["position"] == [1150, 2000, 0]
     assert first["path"] == [list(p) for p in path[:4]]
     assert first["path_start"] == 0
+    assert first["path_codes"] == [8, 8, 0, 1]
     assert first["map_time"]
 
-    await _next_map(hass, coordinator, listeners, _synthetic_map(path=path, position=(1250, 2000, 5)))
+    await _next_map(hass, coordinator, listeners, _synthetic_map(path=path, position=(1250, 2000, 5), codes=[8, 8, 0, 1, 1, 12]))
     more = (await client.receive_json())["event"]
     assert more["position"] == [1250, 2000, 5]
     assert more["path"] == [list(p) for p in path[4:]]
     assert more["path_start"] == 4
+    assert more["path_codes"] == [1, 12]
 
     # A new job starts a new path: it is sent from its beginning.
     await _next_map(hass, coordinator, listeners, _synthetic_map(path=[(9, 9), (59, 9)], position=(59, 9, 0)))
     new = (await client.receive_json())["event"]
     assert new["path_start"] == 0
     assert new["path"] == [[9, 9], [59, 9]]
+    assert new["path_codes"] == []  # this map has no codes
 
 
 async def test_live_feed_starts_with_the_end_of_a_long_path(hass: HomeAssistant, tmp_path: Path, hass_ws_client) -> None:

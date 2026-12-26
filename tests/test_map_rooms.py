@@ -6,6 +6,8 @@ import struct
 
 from custom_components.roborock_obstacle_photos.map_rooms import (
     CELL_MM,
+    parse_areas,
+    parse_carpets,
     parse_rooms,
     rooms_digest,
 )
@@ -151,3 +153,38 @@ def test_pockets_are_not_joined_across_unmapped_space() -> None:
     ]
     (room,) = parse_rooms(_raw_map(rows))
     assert set(room.outline) == {_mm(*p) for p in [(0, 0), (10, 0), (10, 3), (0, 3)]}
+
+
+def _block(kind: int, count: int, *values: int) -> bytes:
+    data = struct.pack(f"<{len(values)}H", *values)
+    return struct.pack("<HHIHH", kind, 12, len(data), count, 0) + data
+
+
+def test_carpets_are_outlined_and_specks_dropped() -> None:
+    width, height = 20, 12
+    submap = bytearray(width * height)
+    for y in range(2, 8):
+        for x in range(3, 13):
+            submap[y * width + x] = 1
+    submap[11 * width + 18] = 1  # a speck
+    raw = _raw_map(["." * width] * height)
+    raw = raw[: -len(submap)] + bytes(submap)
+    (carpet,) = parse_carpets(raw)
+    assert set(carpet) == {_mm(3, 2), _mm(13, 2), _mm(13, 8), _mm(3, 8)}
+    assert parse_carpets(_raw_map(["11"])) == []
+
+
+def test_restricted_areas_and_walls() -> None:
+    raw = _raw_map(["11"])
+    assert parse_areas(raw) == {"no_go": [], "no_mop": [], "walls": []}
+    raw += _block(9, 1, 10, 20, 30, 20, 30, 40, 10, 40) + _block(12, 0) + _block(10, 1, 5, 6, 7, 8)
+    assert parse_areas(raw) == {
+        "no_go": [[(10, 20), (30, 20), (30, 40), (10, 40)]],
+        "no_mop": [],
+        "walls": [[(5, 6), (7, 8)]],
+    }
+
+
+def test_areas_with_a_wrong_count_do_not_read_past_the_end() -> None:
+    raw = _raw_map(["11"]) + _block(10, 9, 5, 6, 7, 8)
+    assert parse_areas(raw)["walls"] == [[(5, 6), (7, 8)]]

@@ -13,6 +13,7 @@ import struct
 from .const import PET_TYPES
 
 PATH_BLOCK = 3
+PATH_CODES_BLOCK = 18
 ROBOT_POSITION_BLOCK = 8
 OBSTACLES_WITH_PHOTO_BLOCK = 15
 OTHER = "other"
@@ -113,6 +114,19 @@ def parse_path(raw: bytes) -> list[tuple[int, int]]:
                 struct.unpack_from("<HH", data, offset)
                 for offset in range(0, len(data) - 3, 4)
             ]
+    return []
+
+
+def parse_path_codes(raw: bytes) -> list[int]:
+    """Return the robot's code for each point of the path, in the same order.
+
+    The codes say how the robot was cleaning there. The stock map parser reads
+    1 as mopped; the codes are passed on as they are because newer robots use
+    others too. Empty on maps without them.
+    """
+    for block_type, _header, data in _blocks(raw):
+        if block_type == PATH_CODES_BLOCK:
+            return list(data)
     return []
 
 

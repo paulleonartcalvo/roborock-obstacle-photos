@@ -35,7 +35,7 @@ def ws_obstacles(
     connection: websocket_api.ActiveConnection,
     msg: dict[str, Any],
 ) -> None:
-    """Return each vacuum's obstacles on the current map, all saved photos and room outlines."""
+    """Return each vacuum's obstacles on the current map, all saved photos, rooms, carpets and restricted areas."""
     connection.send_result(
         msg["id"], [_vacuum_payload(hass, manager) for manager in async_get_managers(hass)]
     )
@@ -73,6 +73,7 @@ def ws_live(
                     "position": manager.position,
                     "path": path[start:],
                     "path_start": start,
+                    "path_codes": manager.path_codes[start : len(path)],
                     "map_time": manager.map_time,
                 },
             )
@@ -144,4 +145,6 @@ def _vacuum_payload(hass: HomeAssistant, manager: ObstaclePhotoManager) -> dict[
         "current": current,
         "history": history,
         "rooms": rooms,
+        "carpets": manager.carpets,
+        "areas": manager.areas,
     }

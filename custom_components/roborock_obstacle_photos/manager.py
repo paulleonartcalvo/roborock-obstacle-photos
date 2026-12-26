@@ -39,10 +39,17 @@ from .map_obstacles import (
     label_for,
     parse_obstacles_with_photo,
     parse_path,
+    parse_path_codes,
     parse_position,
     zone_coverage,
 )
-from .map_rooms import MapRoom, parse_rooms, rooms_digest
+from .map_rooms import (
+    MapRoom,
+    parse_areas,
+    parse_carpets,
+    parse_rooms,
+    rooms_digest,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -108,12 +115,15 @@ class ObstaclePhotoManager:
         self._photos: dict[str, dict[str, Any]] = {}
         # Path driven in the current or last job, and named marks into it.
         self.path: list[tuple[int, int]] = []
+        self.path_codes: list[int] = []
         # Where the robot was on the last map: x, y, heading; and when that was.
         self.position: tuple[int, int, int | None] | None = None
         self.map_time: datetime | None = None
         self._last_raw: bytes | None = None
         # Room outlines from the map, re-traced only when the layout changes.
         self.rooms: list[MapRoom] = []
+        self.carpets: list[list[tuple[int, int]]] = []
+        self.areas: dict[str, list[list[tuple[int, int]]]] = {}
         self._rooms_digest: str | None = None
         self._marks: dict[str, dict[str, Any]] = {}
         self._lock = asyncio.Lock()
@@ -281,6 +291,9 @@ class ObstaclePhotoManager:
                 return
             try:
                 self.path = await self.hass.async_add_executor_job(parse_path, raw)
+                self.path_codes = await self.hass.async_add_executor_job(
+                    parse_path_codes, raw
+                )
                 self.position = await self.hass.async_add_executor_job(
                     parse_position, raw
                 )
@@ -288,9 +301,13 @@ class ObstaclePhotoManager:
                     self._last_raw = raw
                     self.map_time = dt_util.utcnow()
                     async_dispatcher_send(self.hass, signal_map(self.duid))
+                self.areas = await self.hass.async_add_executor_job(parse_areas, raw)
                 digest = await self.hass.async_add_executor_job(rooms_digest, raw)
                 if digest != self._rooms_digest:
                     self.rooms = await self.hass.async_add_executor_job(parse_rooms, raw)
+                    self.carpets = await self.hass.async_add_executor_job(
+                        parse_carpets, raw
+                    )
                     self._rooms_digest = digest
                 obstacles = await self.hass.async_add_executor_job(
                     parse_obstacles_with_photo, raw

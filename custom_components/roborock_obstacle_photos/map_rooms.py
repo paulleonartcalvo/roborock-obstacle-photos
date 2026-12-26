@@ -1,4 +1,4 @@
-"""Read room outlines from a raw Roborock map, for clicking rooms on the map card.
+"""Read rooms, carpets and restricted areas from a raw Roborock map.
 
 The map's image block stores one byte per 50 mm cell. A cell whose low three
 bits are 7 belongs to a room, and the rest of the byte is the room (segment)
@@ -9,6 +9,7 @@ app are flagged in the submap block and left out here, as the app does.
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Iterator
 from dataclasses import dataclass
 import hashlib
 import struct
@@ -17,12 +18,16 @@ from .map_obstacles import _blocks
 
 IMAGE_BLOCK = 2
 SUBMAP_BLOCK = 17
+AREA_BLOCKS = {"no_go": 9, "no_mop": 12}  # four corners each
+WALLS_BLOCK = 10  # two ends each
 CELL_MM = 50
 
 _MAP_OUTSIDE = 0x00
 _MAP_INSIDE = 0xFF
 _MAP_SCAN = 0x07
+_CARPET = 1
 _REMOVED = 8 | 16  # removed border, removed area
+_MIN_CARPET_CELLS = 20  # smaller patches are specks
 _SIMPLIFY_CELLS = 0.75  # how far (in cells) a simplified outline may stray
 _CLOSE_CELLS = 2  # slits and notches up to this wide (walls, furniture legs) are filled
 
@@ -96,10 +101,57 @@ def parse_rooms(raw: bytes) -> list[MapRoom]:
     return rooms
 
 
+def parse_carpets(raw: bytes) -> list[list[tuple[int, int]]]:
+    """Return the outline of every carpet on the map, in map millimetres."""
+    header = submap = None
+    for block_type, block_header, data in _blocks(raw):
+        if block_type == IMAGE_BLOCK:
+            header = block_header
+        elif block_type == SUBMAP_BLOCK:
+            submap = data
+    if submap is None or header is None or len(header) < 16:
+        return []
+    top, left, _height, width = struct.unpack_from("<iiii", header, len(header) - 16)
+    if width <= 0:
+        return []
+    cells = {
+        (i % width, i // width)
+        for i, value in enumerate(submap)
+        if value & _CARPET and not value & _REMOVED
+    }
+    outlines = (_outline(part) for part in _parts(cells) if len(part) >= _MIN_CARPET_CELLS)
+    return sorted(
+        [((x + left) * CELL_MM, (y + top) * CELL_MM) for x, y in outline]
+        for outline in outlines
+        if len(outline) >= 3
+    )
+
+
+def parse_areas(raw: bytes) -> dict[str, list[list[tuple[int, int]]]]:
+    """Return no-go areas, no-mop areas and virtual walls as lists of points."""
+    corners = {block: (kind, 4) for kind, block in AREA_BLOCKS.items()} | {WALLS_BLOCK: ("walls", 2)}
+    areas: dict[str, list[list[tuple[int, int]]]] = {kind: [] for kind, _ in corners.values()}
+    for block_type, header, data in _blocks(raw):
+        if block_type not in corners or len(header) < 10:
+            continue
+        kind, points = corners[block_type]
+        size = points * 4
+        count = min(struct.unpack_from("<H", header, 8)[0], len(data) // size)
+        areas[kind] += [
+            [struct.unpack_from("<HH", data, i * size + p * 4) for p in range(points)]
+            for i in range(count)
+        ]
+    return areas
+
+
 def _largest_part(cells: set[tuple[int, int]]) -> set[tuple[int, int]]:
     """The biggest 4-connected group of cells (stray specks are dropped)."""
+    return max(_parts(cells), key=len, default=set())
+
+
+def _parts(cells: set[tuple[int, int]]) -> Iterator[set[tuple[int, int]]]:
+    """Every 4-connected group of cells."""
     left = set(cells)
-    best: set[tuple[int, int]] = set()
     while left:
         start = left.pop()
         part = {start}
@@ -111,9 +163,7 @@ def _largest_part(cells: set[tuple[int, int]]) -> set[tuple[int, int]]:
                     left.remove(n)
                     part.add(n)
                     queue.append(n)
-        if len(part) > len(best):
-            best = part
-    return best
+        yield part
 
 
 def _close(cells: set[tuple[int, int]], fillable: set[tuple[int, int]]) -> set[tuple[int, int]]:
